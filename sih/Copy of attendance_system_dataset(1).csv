@@ -1,0 +1,3 @@
+AdminID,Name,Role,Department,Email
+A001,Dr. Meera Joshi,SuperAdmin,All,meera.joshi@college.edu
+A002,Prof. Rajesh Kumar,DepartmentAdmin,Computer Science,rajesh.kumar@college.edu

@@ -1,0 +1,467 @@
+import streamlit as st
+import sqlite3
+import pandas as pd
+import numpy as np
+import cv2
+import face_recognition
+from datetime import datetime, timedelta
+import time
+import os
+from PIL import Image
+import io
+import base64
+
+# Database setup
+def init_db():
+    conn = sqlite3.connect("attendance.db")
+    c = conn.cursor()
+    
+    # Create users table
+    c.execute('''CREATE TABLE IF NOT EXISTS users
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  username TEXT UNIQUE NOT NULL,
+                  password TEXT NOT NULL,
+                  role TEXT NOT NULL,
+                  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''')
+    
+    # Create students table with face encoding
+    c.execute('''CREATE TABLE IF NOT EXISTS students
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  student_id TEXT UNIQUE NOT NULL,
+                  name TEXT NOT NULL,
+                  course TEXT NOT NULL,
+                  face_encoding BLOB,
+                  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''')
+    
+    # Create attendance table
+    c.execute('''CREATE TABLE IF NOT EXISTS attendance
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  student_id TEXT NOT NULL,
+                  status TEXT NOT NULL,
+                  timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                  FOREIGN KEY (student_id) REFERENCES students (student_id))''')
+    
+    # Create admin user if not exists
+    c.execute("INSERT OR IGNORE INTO users (username, password, role) VALUES (?, ?, ?)", 
+              ("admin", "admin123", "admin"))
+    
+    conn.commit()
+    conn.close()
+
+def add_user(username, password, role):
+    conn = sqlite3.connect("attendance.db")
+    c = conn.cursor()
+    c.execute("INSERT INTO users (username, password, role) VALUES (?, ?, ?)", 
+              (username, password, role))
+    conn.commit()
+    conn.close()
+
+def get_user(username, password):
+    conn = sqlite3.connect("attendance.db")
+    c = conn.cursor()
+    c.execute("SELECT * FROM users WHERE username=? AND password=?", (username, password))
+    user = c.fetchone()
+    conn.close()
+    return user
+
+def add_student(student_id, name, course, face_encoding=None):
+    conn = sqlite3.connect("attendance.db")
+    c = conn.cursor()
+    c.execute("INSERT INTO students (student_id, name, course, face_encoding) VALUES (?, ?, ?, ?)",
+              (student_id, name, course, face_encoding))
+    conn.commit()
+    conn.close()
+
+def get_all_students():
+    conn = sqlite3.connect("attendance.db")
+    c = conn.cursor()
+    c.execute("SELECT student_id, name, course FROM students")
+    students = c.fetchall()
+    conn.close()
+    return students
+
+def get_student_face_encodings():
+    conn = sqlite3.connect("attendance.db")
+    c = conn.cursor()
+    c.execute("SELECT student_id, name, face_encoding FROM students WHERE face_encoding IS NOT NULL")
+    students = c.fetchall()
+    conn.close()
+    return students
+
+def mark_attendance(student_id, status="Present"):
+    conn = sqlite3.connect("attendance.db")
+    c = conn.cursor()
+    c.execute("INSERT INTO attendance (student_id, status) VALUES (?, ?)", (student_id, status))
+    conn.commit()
+    conn.close()
+
+def get_today_attendance():
+    conn = sqlite3.connect("attendance.db")
+    c = conn.cursor()
+    c.execute("""SELECT s.name, a.status, a.timestamp 
+                 FROM attendance a 
+                 JOIN students s ON a.student_id = s.student_id 
+                 WHERE DATE(a.timestamp) = DATE('now') 
+                 ORDER BY a.timestamp DESC""")
+    data = c.fetchall()
+    conn.close()
+    return data
+
+def get_student_attendance(student_id):
+    conn = sqlite3.connect("attendance.db")
+    c = conn.cursor()
+    c.execute("""SELECT DATE(timestamp), status 
+                 FROM attendance 
+                 WHERE student_id = ? 
+                 ORDER BY timestamp DESC""", (student_id,))
+    data = c.fetchall()
+    conn.close()
+    return data
+
+def get_attendance_stats():
+    conn = sqlite3.connect("attendance.db")
+    c = conn.cursor()
+    
+    # Today's stats
+    c.execute("""SELECT COUNT(DISTINCT student_id) FROM attendance 
+                 WHERE DATE(timestamp) = DATE('now') AND status = 'Present'""")
+    today_present = c.fetchone()[0] or 0
+    
+    c.execute("SELECT COUNT(*) FROM students")
+    total_students = c.fetchone()[0] or 0
+    
+    # Weekly stats
+    c.execute("""SELECT DATE(timestamp), COUNT(DISTINCT student_id) 
+                 FROM attendance 
+                 WHERE timestamp >= DATE('now', '-7 days') AND status = 'Present'
+                 GROUP BY DATE(timestamp)""")
+    weekly_data = c.fetchall()
+    
+    conn.close()
+    return today_present, total_students, weekly_data
+
+# Face Recognition Functions
+def encode_face(image):
+    rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    face_locations = face_recognition.face_locations(rgb_image)
+    face_encodings = face_recognition.face_encodings(rgb_image, face_locations)
+    return face_encodings[0] if face_encodings else None
+
+def recognize_face(image, known_encodings, known_names):
+    rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    face_locations = face_recognition.face_locations(rgb_image)
+    face_encodings = face_recognition.face_encodings(rgb_image, face_locations)
+    
+    recognized_names = []
+    for face_encoding in face_encodings:
+        matches = face_recognition.compare_faces(known_encodings, face_encoding)
+        face_distances = face_recognition.face_distance(known_encodings, face_encoding)
+        
+        if True in matches:
+            best_match_index = np.argmin(face_distances)
+            if face_distances[best_match_index] < 0.6:  # Confidence threshold
+                recognized_names.append(known_names[best_match_index])
+    
+    return recognized_names
+
+# Streamlit App
+st.set_page_config(
+    page_title="Smart Attendance System",
+    page_icon="🎓",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+# Custom CSS
+st.markdown("""
+<style>
+    .main-header {
+        font-size: 3rem;
+        color: #1f77b4;
+        text-align: center;
+        margin-bottom: 2rem;
+    }
+    .metric-card {
+        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+        padding: 20px;
+        border-radius: 10px;
+        color: white;
+        text-align: center;
+    }
+    .sidebar .sidebar-content {
+        background: linear-gradient(180deg, #2c3e50 0%, #3498db 100%);
+        color: white;
+    }
+</style>
+""", unsafe_allow_html=True)
+
+# Initialize database
+init_db()
+
+# Session state
+if "user" not in st.session_state:
+    st.session_state.user = None
+if "page" not in st.session_state:
+    st.session_state.page = "login"
+
+# Login Page
+if st.session_state.user is None:
+    st.markdown("<h1 class='main-header'>🎓 Automated Student Attendance System</h1>", unsafe_allow_html=True)
+    
+    col1, col2, col3 = st.columns([1, 2, 1])
+    with col2:
+        with st.form("login_form"):
+            st.subheader("🔐 Administrator Login")
+            username = st.text_input("Username", value="admin")
+            password = st.text_input("Password", type="password", value="admin123")
+            submit = st.form_submit_button("Login", use_container_width=True)
+            
+            if submit:
+                user = get_user(username, password)
+                if user:
+                    st.session_state.user = user
+                    st.session_state.page = "dashboard"
+                    st.success("Login successful!")
+                    st.experimental_rerun()
+                else:
+                    st.error("Invalid credentials")
+    
+    st.markdown("---")
+    st.info("""
+    ### 📋 System Features:
+    - **Facial Recognition Attendance**: Automated attendance using AI
+    - **Real-time Analytics**: Live attendance statistics and reports
+    - **Student Management**: Comprehensive student database
+    - **Multi-role Access**: Admin, Faculty, and Student portals
+    - **CSV Export**: Download attendance reports
+    """)
+    
+    st.stop()
+
+# Main Application
+user_role = st.session_state.user[3]
+
+# Sidebar Navigation
+with st.sidebar:
+    st.markdown("### 🎓 Navigation")
+    if user_role == "admin":
+        pages = ["Dashboard", "Student Management", "Attendance", "Analytics", "Settings"]
+    else:
+        pages = ["Dashboard", "My Attendance"]
+    
+    selected_page = st.radio("Menu", pages, key="nav")
+    st.session_state.page = selected_page.lower().replace(" ", "_")
+    
+    st.markdown("---")
+    st.markdown(f"**Logged in as:** {st.session_state.user[1]}")
+    st.markdown(f"**Role:** {user_role.title()}")
+    
+    if st.button("🚪 Logout"):
+        st.session_state.user = None
+        st.session_state.page = "login"
+        st.experimental_rerun()
+
+# Dashboard Page
+if st.session_state.page == "dashboard":
+    st.markdown("<h1 class='main-header'>📊 Dashboard</h1>", unsafe_allow_html=True)
+    
+    # Metrics
+    today_present, total_students, weekly_data = get_attendance_stats()
+    attendance_rate = (today_present / total_students * 100) if total_students > 0 else 0
+    
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        st.metric("Total Students", total_students)
+    with col2:
+        st.metric("Today's Attendance", today_present)
+    with col3:
+        st.metric("Attendance Rate", f"{attendance_rate:.1f}%")
+    
+    # Quick Actions
+    st.subheader("🚀 Quick Actions")
+    col1, col2, col3 = st.columns(3)
+    
+    with col1:
+        if st.button("📸 Take Attendance", use_container_width=True):
+            st.session_state.page = "attendance"
+            st.experimental_rerun()
+    
+    with col2:
+        if st.button("👥 Manage Students", use_container_width=True):
+            st.session_state.page = "student_management"
+            st.experimental_rerun()
+    
+    with col3:
+        if st.button("📊 View Analytics", use_container_width=True):
+            st.session_state.page = "analytics"
+            st.experimental_rerun()
+    
+    # Recent Attendance
+    st.subheader("📋 Recent Attendance")
+    recent_attendance = get_today_attendance()[:10]
+    if recent_attendance:
+        df = pd.DataFrame(recent_attendance, columns=['Student', 'Status', 'Timestamp'])
+        st.dataframe(df, use_container_width=True)
+    else:
+        st.info("No attendance records for today")
+
+# Student Management Page
+elif st.session_state.page == "student_management":
+    st.markdown("<h1 class='main-header'>👥 Student Management</h1>", unsafe_allow_html=True)
+    
+    tab1, tab2 = st.tabs(["Add Student", "View Students"])
+    
+    with tab1:
+        with st.form("add_student_form"):
+            col1, col2 = st.columns(2)
+            with col1:
+                student_id = st.text_input("Student ID")
+                name = st.text_input("Full Name")
+            with col2:
+                course = st.text_input("Course")
+                face_image = st.file_uploader("Upload Face Image", type=['jpg', 'jpeg', 'png'])
+            
+            if st.form_submit_button("Add Student"):
+                if student_id and name and course:
+                    face_encoding = None
+                    if face_image:
+                        image = np.array(Image.open(face_image))
+                        face_encoding = encode_face(image)
+                        if face_encoding is None:
+                            st.warning("No face detected in the image. Student added without face data.")
+                    
+                    add_student(student_id, name, course, face_encoding.tobytes() if face_encoding is not None else None)
+                    st.success(f"Student {name} added successfully!")
+                else:
+                    st.error("Please fill all required fields")
+    
+    with tab2:
+        students = get_all_students()
+        if students:
+            df = pd.DataFrame(students, columns=['Student ID', 'Name', 'Course'])
+            st.dataframe(df, use_container_width=True)
+            
+            # Export to CSV
+            csv = df.to_csv(index=False)
+            st.download_button(
+                "📥 Export to CSV",
+                data=csv,
+                file_name="students_list.csv",
+                mime="text/csv"
+            )
+        else:
+            st.info("No students registered yet")
+
+# Attendance Page
+elif st.session_state.page == "attendance":
+    st.markdown("<h1 class='main-header'>📸 Attendance</h1>", unsafe_allow_html=True)
+    
+    col1, col2 = st.columns(2)
+    
+    with col1:
+        st.subheader("Facial Recognition Attendance")
+        camera_input = st.camera_input("Take a photo for attendance")
+        
+        if camera_input:
+            image = np.array(Image.open(camera_input))
+            
+            # Get known face encodings
+            known_students = get_student_face_encodings()
+            known_encodings = []
+            known_names = []
+            
+            for student_id, name, encoding_blob in known_students:
+                if encoding_blob:
+                    encoding = np.frombuffer(encoding_blob, dtype=np.float64)
+                    known_encodings.append(encoding)
+                    known_names.append(student_id)
+            
+            if known_encodings:
+                recognized_ids = recognize_face(image, known_encodings, known_names)
+                
+                if recognized_ids:
+                    for student_id in recognized_ids:
+                        mark_attendance(student_id, "Present")
+                        st.success(f"✅ Attendance marked for {student_id}")
+                else:
+                    st.warning("❌ No recognized students found")
+            else:
+                st.error("No face encodings available in database")
+    
+    with col2:
+        st.subheader("Manual Attendance")
+        students = get_all_students()
+        student_options = {f"{s[0]} - {s[1]}": s[0] for s in students}
+        
+        selected_student = st.selectbox("Select Student", options=list(student_options.keys()))
+        if st.button("Mark Present", use_container_width=True):
+            student_id = student_options[selected_student]
+            mark_attendance(student_id, "Present")
+            st.success(f"Attendance marked for {selected_student}")
+
+# Analytics Page
+elif st.session_state.page == "analytics":
+    st.markdown("<h1 class='main-header'>📊 Analytics</h1>", unsafe_allow_html=True)
+    
+    # Attendance statistics
+    today_present, total_students, weekly_data = get_attendance_stats()
+    
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        st.metric("Total Students", total_students)
+    with col2:
+        st.metric("Present Today", today_present)
+    with col3:
+        attendance_rate = (today_present / total_students * 100) if total_students > 0 else 0
+        st.metric("Attendance Rate", f"{attendance_rate:.1f}%")
+    
+    # Weekly attendance chart
+    if weekly_data:
+        weekly_df = pd.DataFrame(weekly_data, columns=['Date', 'Present'])
+        st.subheader("📈 Weekly Attendance Trend")
+        st.line_chart(weekly_df.set_index('Date'))
+    
+    # Export data
+    st.subheader("📥 Export Data")
+    attendance_data = get_today_attendance()
+    if attendance_data:
+        df = pd.DataFrame(attendance_data, columns=['Student', 'Status', 'Timestamp'])
+        csv = df.to_csv(index=False)
+        st.download_button(
+            "Download Today's Attendance",
+            data=csv,
+            file_name=f"attendance_{datetime.now().date()}.csv",
+            mime="text/csv"
+        )
+
+# Settings Page
+elif st.session_state.page == "settings" and user_role == "admin":
+    st.markdown("<h1 class='main-header'>⚙️ Settings</h1>", unsafe_allow_html=True)
+    
+    st.subheader("System Configuration")
+    st.text_input("College Name", value="ABC College")
+    st.number_input("Attendance Threshold (%)", min_value=0, max_value=100, value=75)
+    
+    st.subheader("User Management")
+    with st.form("add_user_form"):
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            new_username = st.text_input("Username")
+        with col2:
+            new_password = st.text_input("Password", type="password")
+        with col3:
+            new_role = st.selectbox("Role", ["admin", "faculty"])
+        
+        if st.form_submit_button("Add User"):
+            add_user(new_username, new_password, new_role)
+            st.success("User added successfully!")
+
+# Footer
+st.markdown("---")
+st.markdown("""
+<div style='text-align: center; color: #666;'>
+    <p>🤖 <strong>Automated Student Attendance Monitoring System</strong></p>
+    <p>Powered by Facial Recognition AI • College Management Solution</p>
+    <p>© 2024 Smart Attendance System v2.0</p>
+</div>
+""", unsafe_allow_html=True)
